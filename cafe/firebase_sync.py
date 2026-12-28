@@ -12,6 +12,11 @@ import time
 import sqlite3
 import json
 import traceback
+import diagnostics
+import math
+from threading import RLock
+from functools import wraps
+from stock_control import deduct, StockError, init_history, history_position, tag_restock
 from datetime import datetime, date, timedelta
 
 import firebase_admin
@@ -345,38 +350,44 @@ def upsert_item_from_mobile(conn, item_data):
     if not name or not category:
         return None
 
-    ensure_category_exists(conn, category)
-
-    price = safe_val(item_data.get('price'))
-    cost = safe_val(item_data.get('cost', 0))
+    price = float(item_data['price'])
+    cost = float(item_data.get('cost') or 0)
     stock = item_data.get('stock')
-    available = 1 if item_data.get('available', True) else 0
-    item_type = item_data.get('type') or 'fixed'
-    barcode_value = item_data.get('barcode_value')
-
-    existing = None
+    if not all(math.isfinite(x) and x >= 0 for x in (price, cost)):
+        raise ValueError("Invalid price or cost")
+    available = int(bool(item_data.get('available', True)))
+    kind = item_data.get('type') or 'fixed'
+    barcode = item_data.get('barcode_value') or None
+    if kind not in ('fixed', 'recipe'):
+        raise ValueError("Invalid item type")
+    if barcode and cur.execute("SELECT 1 FROM items WHERE barcode_value=? AND id IS NOT ?",
+                               (barcode, requested_item_id)).fetchone():
+        raise ValueError("Barcode already in use")
+    ensure_category_exists(conn, category)
     if requested_item_id:
-        cur.execute("SELECT id FROM items WHERE id=?", (requested_item_id,))
-        existing = cur.fetchone()
-
-    if not existing:
-        cur.execute("SELECT id FROM items WHERE name=?", (name,))
-        existing = cur.fetchone()
-
-    if existing:
-        item_id = existing[0]
-        cur.execute("""
-            UPDATE items
-            SET category=?, price=?, cost=?, stock=?, available=?, type=?, barcode_value=?
-            WHERE id=?
-        """, (category, price, cost, stock, available, item_type, barcode_value, item_id))
+        item_id = requested_item_id
+        existing = cur.execute("SELECT stock,available FROM items WHERE id=?", (item_id,)).fetchone()
+        if not existing:
+            return None
+        # Older phones always send the displayed count, even for a price edit.
+        if 'original_stock' not in item_data or stock == item_data['original_stock']:
+            stock = existing[0]
+        elif existing[0] != item_data['original_stock']:
+            raise ValueError("Stock changed. Refresh inventory and edit again.")
+        if 'original_available' not in item_data or item_data['original_available'] == item_data.get('available'):
+            available = existing[1]
+        cur.execute("""UPDATE items SET name=?,category=?,price=?,cost=?,stock=?,
+                       available=?,type=?,barcode_value=? WHERE id=?""",
+                    (name, category, price, cost, stock, available, kind, barcode, item_id))
     else:
-        cur.execute("""
-            INSERT INTO items (name, category, price, cost, stock, available, type, barcode_value)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (name, category, price, cost, stock, available, item_type, barcode_value))
+        if item_data.get("action") == "update":
+            return None
+        cur.execute("""INSERT INTO items (name,category,price,cost,stock,available,type,barcode_value)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    (name, category, price, cost, stock, available, kind, barcode))
         item_id = cur.lastrowid
-
+    if stock is not None and (not isinstance(stock, (int, float)) or not math.isfinite(stock) or stock < 0):
+        raise ValueError("Invalid stock")
     return item_id
 
 
@@ -385,7 +396,10 @@ def increment_item_stock_from_mobile(conn, item_data):
     cur = conn.cursor()
     item_id = item_data.get('item_id') or item_data.get('id')
     try:
-        quantity_delta = int(item_data.get('quantity_delta'))
+        raw_delta = item_data.get("quantity_delta")
+        quantity_delta = int(raw_delta)
+        if isinstance(raw_delta, float) and quantity_delta != raw_delta:
+            return None
     except (TypeError, ValueError):
         return None
     if not item_id or quantity_delta <= 0:
@@ -393,8 +407,8 @@ def increment_item_stock_from_mobile(conn, item_data):
 
     cur.execute("""
         UPDATE items
-        SET stock = COALESCE(stock, 0) + ?, available = 1
-        WHERE id = ? AND type = 'fixed'
+        SET stock = stock + ?, available = 1
+        WHERE id = ? AND type = 'fixed' AND stock IS NOT NULL
     """, (quantity_delta, item_id))
     if cur.rowcount == 0:
         return None
@@ -417,260 +431,139 @@ def delete_item_from_mobile(conn, item_data):
     return item_id
 
 
-def import_mobile_inventory_requests(conn, db):
-    cur = conn.cursor()
-    docs = db.collection('mobile_inventory_requests').where('status', '==', 'pending').get()
-
+def _import_requests(conn, db, collection, result_field, apply):
+    docs = db.collection(collection).where('status', '==', 'pending').get()
     imported = 0
     for doc in docs:
         data = doc.to_dict() or {}
         operation_id = data.get('operation_id') or doc.id
-        previous_result = processed_mobile_result(conn, operation_id)
-        if previous_result is not None:
-            mark_duplicate_request_synced(doc, 'item_id', previous_result)
+        diagnostics.event("request.received", area=collection, operation=operation_id, item_id=data.get("item_id"),
+                          qty=data.get("quantity_delta"), previous=data.get("original_stock"), current=data.get("stock"))
+        try:
+            # Serialize the duplicate check and the write. Never call Firebase
+            # while holding SQLite's writer lock.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                previous = processed_mobile_result(conn, operation_id)
+                if previous is None:
+                    result = apply(conn, data)
+                    if not result.get(result_field):
+                        raise ValueError("Missing or invalid record")
+                    record_processed_mobile_request(conn, operation_id, collection, result[result_field])
+        except (ValueError, KeyError, TypeError, OverflowError, sqlite3.IntegrityError) as exc:
+            diagnostics.event("request.rejected", area=collection, operation=operation_id, error=exc)
+            doc.reference.set({
+                'status': 'error', 'request_status': 'error',
+                'error_message': str(exc),
+                'error_message_ar': str(exc) if isinstance(exc, StockError) else 'تعذر تنفيذ الطلب. تحقق من البيانات والمخزون.',
+                'updated_at': datetime.now().isoformat(),
+            }, merge=True)
             continue
-        action = data.get('action') or 'upsert'
-        if action == 'delete':
-            item_id = delete_item_from_mobile(conn, data)
-        elif action == 'increment_stock':
-            item_id = increment_item_stock_from_mobile(conn, data)
-        else:
-            item_id = upsert_item_from_mobile(conn, data)
-        if item_id:
-            record_processed_mobile_request(
-                conn, operation_id, 'mobile_inventory_requests', item_id)
-            conn.commit()
-            doc.reference.set({
-                'status': 'synced',
-                'request_status': 'synced',
-                'synced_at': datetime.now().isoformat(),
-                'updated_at': datetime.now().isoformat(),
-                'item_id': item_id,
-            }, merge=True)
-            imported += 1
-        else:
-            doc.reference.set({
-                'status': 'error',
-                'request_status': 'error',
-                'error_message': 'Inventory item was not found or the request was incomplete.',
-                'error_message_ar': 'العنصر غير موجود أو بيانات الطلب غير مكتملة.',
-                'updated_at': datetime.now().isoformat(),
-            }, merge=True)
-
-    if imported:
-        print(f"[IMPORT] Synced {imported} mobile inventory item(s)")
-
+        if previous is not None:
+            diagnostics.event("request.duplicate", area=collection, operation=operation_id, result_id=previous)
+            mark_duplicate_request_synced(doc, result_field, previous)
+            continue
+        now = datetime.now().isoformat()
+        diagnostics.event("request.applied", area=collection, operation=operation_id, result_id=result[result_field])
+        doc.reference.set({**result, 'status': 'synced', 'request_status': 'synced',
+                           'synced_at': now, 'updated_at': now}, merge=True)
+        diagnostics.event("request.ack", area=collection, operation=operation_id)
+        imported += 1
     return imported
+
+
+def _apply_inventory(conn, data):
+    action = data.get('action') or 'upsert'
+    if action == 'delete':
+        item_id = delete_item_from_mobile(conn, data)
+    elif action == 'increment_stock':
+        cur = conn.cursor()
+        start = history_position(cur)
+        item_id = increment_item_stock_from_mobile(conn, data)
+        tag_restock(cur, start)
+    elif action in ('upsert', 'update', 'create'):
+        item_id = upsert_item_from_mobile(conn, data)
+    else:
+        raise ValueError("Unknown inventory action")
+    return {'item_id': item_id}
+
+
+def import_mobile_inventory_requests(conn, db):
+    return _import_requests(conn, db, 'mobile_inventory_requests', 'item_id', _apply_inventory)
+
+
+def _apply_receipt(conn, data):
+    cur = conn.cursor()
+    date = data.get('date') or datetime.now().isoformat()
+    customer = data.get('customer')
+    status = data.get('receipt_status') or 'paid'
+    if status not in {'paid', 'debt', 'partial'} or (status == 'debt' and not customer):
+        raise ValueError("Invalid status or missing debt customer")
+    items = data.get('items')
+    if not isinstance(items, list) or not items:
+        raise ValueError("Empty receipt")
+    watermark = sync_queue_watermark(conn)
+    cur.execute("""INSERT INTO receipts (date,total,status,customer,income_date)
+                   VALUES (?,0,?,?,?)""", (date, status, customer, date if status == 'paid' else None))
+    receipt_id = cur.lastrowid
+    total = 0
+    for line in items:
+        if not isinstance(line, dict):
+            raise ValueError("Invalid receipt line")
+        qty = float(line['qty'])
+        key = line.get('item_id')
+        row = cur.execute("SELECT id,name,price,cost FROM items WHERE " +
+                          ("id=?" if key else "name=?"), (key or line.get('name'),)).fetchone()
+        if not row:
+            raise ValueError("Item no longer exists")
+        item_id, name, price, cost = row
+        if line.get("price") is not None:
+            price = float(line["price"])
+            if not math.isfinite(price) or price < 0:
+                raise ValueError("Invalid line price")
+        cur.execute("""INSERT INTO receipt_items (receipt_id,item_id,name,qty,price,cost)
+                       VALUES (?,?,?,?,?,?)""", (receipt_id, item_id, name, qty, price, cost or 0))
+        deduct(cur, item_id, qty, cur.lastrowid)
+        total += price * qty
+    if not math.isfinite(total):
+        raise ValueError("Invalid receipt total")
+    cur.execute("UPDATE receipts SET total=? WHERE id=?", (total, receipt_id))
+    if status == 'debt':
+        cur.execute("""INSERT INTO debts (customer,amount,paid,note,created_at,receipt_id)
+                       VALUES (?,?,0,?,?,?)""", (customer, total, 'إدخال يدوي من الهاتف', date, receipt_id))
+    suppress_notifications_since(conn, watermark)
+    return {'receipt_id': receipt_id, 'total': total}
 
 
 def import_mobile_receipt_requests(conn, db):
-    cur = conn.cursor()
     ensure_receipt_columns(conn)
+    return _import_requests(conn, db, 'mobile_receipt_requests', 'receipt_id', _apply_receipt)
 
-    docs = db.collection('mobile_receipt_requests').where('status', '==', 'pending').get()
 
-    imported = 0
-    for doc in docs:
-        data = doc.to_dict() or {}
-        operation_id = data.get('operation_id') or doc.id
-        previous_result = processed_mobile_result(conn, operation_id)
-        if previous_result is not None:
-            mark_duplicate_request_synced(doc, 'receipt_id', previous_result)
-            continue
-        receipt_date = data.get('date') or datetime.now().isoformat()
-        customer = data.get('customer')
-        status = data.get('receipt_status') or 'paid'
-        if status not in {'paid', 'debt', 'partial'}:
-            status = 'paid'
-        items = data.get('items') or []
-
-        if status == 'debt' and not customer:
-            doc.reference.set({
-                'status': 'error',
-                'request_status': 'error',
-                'error_message': 'Debt receipts require a customer name.',
-                'error_message_ar': 'فاتورة الدين تحتاج إلى اسم الزبون.',
-                'updated_at': datetime.now().isoformat(),
-            }, merge=True)
-            print("[IMPORT] Rejected debt receipt without customer name")
-            continue
-
-        if not isinstance(items, list) or not items:
-            continue
-
-        total = 0.0
-        normalized_items = []
-
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-
-            qty = float(item.get('qty') or 0)
-            if qty <= 0:
-                continue
-
-            item_id = item.get('item_id')
-            item_name = (item.get('name') or '').strip()
-            price = float(item.get('price') or 0)
-            cost = float(item.get('cost') or 0)
-            item_type = item.get('type') or 'fixed'
-
-            if not item_id and item_name:
-                cur.execute("SELECT id, type, cost, price FROM items WHERE name=?", (item_name,))
-                matched = cur.fetchone()
-                if matched:
-                    item_id = matched[0]
-                    item_type = matched[1] or item_type
-                    cost = matched[2] or cost
-                    price = matched[3] or price
-
-            if not item_id:
-                continue
-
-            cur.execute("SELECT name, stock, type, cost, price FROM items WHERE id=?", (item_id,))
-            current = cur.fetchone()
-            if current:
-                item_name = current[0] or item_name
-                current_stock = current[1]
-                item_type = current[2] or item_type
-                cost = current[3] or cost
-                price = current[4] or price
-            else:
-                current_stock = None
-
-            subtotal = price * qty
-            total += subtotal
-
-            normalized_items.append((item_id, item_name, qty, price, cost, item_type))
-
-        if not normalized_items:
-            continue
-
-        notification_watermark = sync_queue_watermark(conn)
-        cur.execute("""
-            INSERT INTO receipts (date, total, status, customer, income_date)
-            VALUES (?, ?, ?, ?, ?)
-        """, (receipt_date, 0, status, customer, receipt_date if status == 'paid' else None))
-        receipt_id = cur.lastrowid
-
-        for item_id, item_name, qty, price, cost, item_type in normalized_items:
-            try:
-                cur.execute("""
-                    INSERT INTO receipt_items (receipt_id, item_id, name, qty, price, cost)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (receipt_id, item_id, item_name, qty, price, cost))
-            except sqlite3.OperationalError:
-                cur.execute("""
-                    INSERT INTO receipt_items (receipt_id, name, qty, price)
-                    VALUES (?, ?, ?, ?)
-                """, (receipt_id, item_name, qty, price))
-
-            try:
-                from utils import handle_sale
-                handle_sale(cur, item_id, item_type, qty)
-            except Exception as exc:
-                print(f"[IMPORT] Could not apply sale for item {item_id}: {exc}")
-
-        cur.execute("UPDATE receipts SET total=? WHERE id=?", (total, receipt_id))
-
-        if status == 'debt' and customer:
-            try:
-                cur.execute("""
-                    INSERT INTO debts (customer, amount, paid, note, created_at, receipt_id)
-                    VALUES (?, ?, 0, ?, ?, ?)
-                """, (customer, total, 'إدخال يدوي من الهاتف', receipt_date, receipt_id))
-            except sqlite3.OperationalError:
-                pass
-
-        # Do not echo a mobile-created receipt back to the phone as a push.
-        suppress_notifications_since(conn, notification_watermark)
-        conn.commit()
-        doc.reference.set({
-            'status': 'synced',
-            'request_status': 'synced',
-            'synced_at': datetime.now().isoformat(),
-            'updated_at': datetime.now().isoformat(),
-            'receipt_id': receipt_id,
-            'total': total,
-        }, merge=True)
-        imported += 1
-
-    if imported:
-        print(f"[IMPORT] Synced {imported} mobile receipt(s)")
-
-    return imported
+def _apply_expense(conn, data):
+    cur = conn.cursor()
+    amount = float(data['amount'])
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError("Invalid amount")
+    fields = (data.get('date') or datetime.now().isoformat(),
+              (data.get('category') or '').strip() or 'Other', amount,
+              (data.get('vendor') or '').strip() or None, (data.get('note') or '').strip() or None)
+    if data.get('action') == 'update':
+        expense_id = data.get('expense_id') or data.get('id')
+        cur.execute("""UPDATE expenses SET date=?,category=?,amount=?,vendor=?,note=?,source='flutter'
+                       WHERE id=?""", (*fields, expense_id))
+        if not cur.rowcount:
+            raise ValueError("Expense not found")
+    else:
+        cur.execute("""INSERT INTO expenses (date,category,amount,vendor,note,source,created_at)
+                       VALUES (?,?,?,?,?,'flutter',?)""", (*fields, datetime.now().isoformat()))
+        expense_id = cur.lastrowid
+    return {'expense_id': expense_id}
 
 
 def import_mobile_expense_requests(conn, db):
-    cur = conn.cursor()
     ensure_expenses_table(conn)
-
-    docs = db.collection('mobile_expense_requests').where('status', '==', 'pending').get()
-
-    imported = 0
-    for doc in docs:
-        data = doc.to_dict() or {}
-        operation_id = data.get('operation_id') or doc.id
-        previous_result = processed_mobile_result(conn, operation_id)
-        if previous_result is not None:
-            mark_duplicate_request_synced(doc, 'expense_id', previous_result)
-            continue
-        action = data.get('action') or 'create'
-        expense_id = data.get('expense_id') or data.get('id')
-        category = (data.get('category') or '').strip() or 'Other'
-        try:
-            amount = float(data.get('amount') or 0)
-        except (TypeError, ValueError):
-            amount = 0
-        if amount <= 0:
-            continue
-
-        expense_date = data.get('date') or datetime.now().isoformat()
-        vendor = (data.get('vendor') or '').strip() or None
-        note = (data.get('note') or '').strip() or None
-
-        if action == 'update' and expense_id:
-            cur.execute("SELECT id FROM expenses WHERE id=?", (expense_id,))
-            if not cur.fetchone():
-                doc.reference.set({
-                    'status': 'error',
-                    'request_status': 'error',
-                    'error_message': f'Expense #{expense_id} was not found.',
-                    'error_message_ar': 'المصروف المطلوب تعديله غير موجود.',
-                    'updated_at': datetime.now().isoformat(),
-                }, merge=True)
-                continue
-
-            cur.execute("""
-                UPDATE expenses
-                SET date=?, category=?, amount=?, vendor=?, note=?, source='flutter'
-                WHERE id=?
-            """, (expense_date, category, amount, vendor, note, expense_id))
-        else:
-            cur.execute("""
-                INSERT INTO expenses (date, category, amount, vendor, note, source, created_at)
-                VALUES (?, ?, ?, ?, ?, 'flutter', ?)
-            """, (expense_date, category, amount, vendor, note, datetime.now().isoformat()))
-            expense_id = cur.lastrowid
-        record_processed_mobile_request(
-            conn, operation_id, 'mobile_receipt_requests', receipt_id)
-        record_processed_mobile_request(
-            conn, operation_id, 'mobile_expense_requests', expense_id)
-        conn.commit()
-
-        doc.reference.set({
-            'status': 'synced',
-            'request_status': 'synced',
-            'synced_at': datetime.now().isoformat(),
-            'updated_at': datetime.now().isoformat(),
-            'expense_id': expense_id,
-        }, merge=True)
-        imported += 1
-
-    if imported:
-        print(f"[IMPORT] Synced {imported} mobile expense(s)")
-
-    return imported
+    return _import_requests(conn, db, 'mobile_expense_requests', 'expense_id', _apply_expense)
 
 
 def ensure_optional_tables():
@@ -798,6 +691,22 @@ def build_change_notification(cur, rows):
     return title, body
 
 
+_upload_lock = RLock()
+
+
+def serialized_upload(func):
+    @wraps(func)
+    def upload(*args, **kwargs):
+        with _upload_lock:
+            try:
+                return func(*args, **kwargs)
+            except Exception as exc:
+                diagnostics.event("upload.error", area=func.__name__, error=exc)
+                raise
+    return upload
+
+
+@serialized_upload
 def process_pending_queue(conn, db, prev_state):
     cur = conn.cursor()
     cur.execute("""
@@ -811,6 +720,7 @@ def process_pending_queue(conn, db, prev_state):
     if not rows:
         return 0
 
+    diagnostics.event("sync.start", count=len(rows), queue_id=rows[-1][0])
     affected = set()
     queue_ids = []
 
@@ -856,14 +766,17 @@ def process_pending_queue(conn, db, prev_state):
 
         cur.executemany("DELETE FROM sync_queue WHERE id = ?", [(qid,) for qid in queue_ids])
         conn.commit()
+        diagnostics.event("sync.sent", count=len(queue_ids), queue_id=queue_ids[-1])
         print(f"[SYNC] Processed {len(queue_ids)} queued change(s)")
         return len(queue_ids)
     except Exception as exc:
+        diagnostics.event("sync.failed", count=len(queue_ids), error=exc)
         print(f"[SYNC ERROR] Could not process queue: {exc}")
         conn.rollback()
         return 0
 
 
+@serialized_upload
 def initial_full_sync(conn, db, prev_state):
     token = load_device_token(db)
     sync_dashboard(conn, db, prev_state)
@@ -911,7 +824,7 @@ def push_all_database_to_firestore():
     conn = get_db()
 
     try:
-        ensure_optional_tables()
+        ensure_expenses_table(conn)
         initial_full_sync(conn, db, {})
         return True
     finally:
@@ -1089,6 +1002,7 @@ def sync_inventory(conn, db):
     cur.execute("SELECT name FROM categories ORDER BY name")
     categories = [r[0] for r in cur.fetchall()]
 
+    diagnostics.event("inventory.upload", count=len(items))
     db.collection("cafe").document("inventory").set(
         wrap_doc(
             "inventory",
@@ -1720,40 +1634,52 @@ def main():
     print(f"  Sync : every {SYNC_INTERVAL}s")
     print("=" * 55)
 
-    db   = init_firebase()
+    try:
+        db = init_firebase()
+        diagnostics.connect(db)
+        diagnostics.event("sync.connected")
+    except (Exception, SystemExit) as exc:
+        diagnostics.event("sync.init_failed", error=exc)
+        raise
     conn = get_db()
 
-    ensure_optional_tables()
+    init_history(conn)
     ensure_expenses_table(conn)
     ensure_sync_queue_and_triggers(conn)
     ensure_processed_mobile_requests(conn)
 
     prev_state = {}
-    bootstrap_done = False
+    next_bootstrap = 0
     next_report_sync = 0
-
-    if not bootstrap_done:
-        try:
-            initial_full_sync(conn, db, prev_state)
-            publish_sync_health(db, conn)
-            bootstrap_done = True
-            print("[SYNC] Initial Firestore bootstrap completed")
-        except Exception as exc:
-            print(f"[SYNC] Initial bootstrap failed: {exc}")
 
     while True:
         try:
             did_work = False
             now = time.time()
+            if now >= next_bootstrap:
+                try:
+                    initial_full_sync(conn, db, prev_state)
+                    diagnostics.event("sync.bootstrap")
+                    next_bootstrap = float("inf")
+                except Exception:
+                    conn.rollback()
+                    diagnostics.event("sync.bootstrap_failed", error=sys.exc_info()[1])
+                    next_bootstrap = now + SYNC_INTERVAL
+                    print(f"[SYNC] Initial bootstrap failed: {traceback.format_exc()}")
             if now >= next_report_sync:
                 next_report_sync = now + SYNC_INTERVAL
                 sync_closed_shift_reports(conn, db)
 
             if "next_mobile_poll_at" not in prev_state or now >= prev_state["next_mobile_poll_at"]:
-                did_work |= bool(import_mobile_inventory_requests(conn, db))
-                did_work |= bool(import_mobile_receipt_requests(conn, db))
-                did_work |= bool(import_mobile_expense_requests(conn, db))
                 prev_state["next_mobile_poll_at"] = now + SYNC_INTERVAL
+                for importer in (import_mobile_inventory_requests, import_mobile_receipt_requests,
+                                 import_mobile_expense_requests):
+                    try:
+                        did_work |= bool(importer(conn, db))
+                    except Exception:
+                        conn.rollback()
+                        diagnostics.event("sync.import_failed", area=importer.__name__, error=sys.exc_info()[1])
+                        print(f"[IMPORT ERROR] {importer.__name__}: {traceback.format_exc()}")
 
             did_work |= bool(process_pending_queue(conn, db, prev_state))
 
@@ -1766,7 +1692,9 @@ def main():
 
         except Exception as exc:
             conn.rollback()
+            diagnostics.event("sync.loop_failed", error=exc)
             print(f"[ERROR]\n{traceback.format_exc()}")
+            time.sleep(2)
             try:
                 publish_sync_health(db, conn, status='error', error=exc)
             except Exception:
@@ -1774,4 +1702,5 @@ def main():
 
 
 if __name__ == "__main__":
+    ensure_optional_tables()
     main()

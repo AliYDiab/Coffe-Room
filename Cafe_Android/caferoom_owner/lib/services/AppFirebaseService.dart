@@ -1,3 +1,4 @@
+import 'diagnostics.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -18,93 +19,74 @@ class FirebaseService {
     _useDemoMode = enabled;
   }
 
+  static Stream<DocumentSnapshot<Map<String, dynamic>>> _snapshots(
+      String name) {
+    return _db.collection('cafe').doc(name).snapshots().map((snap) {
+      Diagnostics.record(
+          snap.metadata.isFromCache ? 'data.cached' : 'data.received',
+          area: name);
+      return snap;
+    }).handleError((Object error, StackTrace stack) {
+      Diagnostics.record('data.error', area: name, error: error, stack: stack);
+      Error.throwWithStackTrace(error, stack);
+    });
+  }
+
   // Streams
   static Stream<Map<String, dynamic>> dashboardDataStream() {
     if (_useDemoMode) {
       return Stream.value(DemoDataService.getDashboardData());
     }
-    return _db
-        .collection('cafe')
-        .doc('dashboard')
-        .snapshots()
-        .map((snap) => snap.data() ?? {});
+    return _snapshots('dashboard').map((snap) => snap.data() ?? {});
   }
 
   static Stream<Map<String, dynamic>> inventoryDataStream() {
     if (_useDemoMode) {
       return Stream.value(DemoDataService.getInventoryData());
     }
-    return _db
-        .collection('cafe')
-        .doc('inventory')
-        .snapshots()
-        .map((snap) => snap.data() ?? {});
+    return _snapshots('inventory').map((snap) => snap.data() ?? {});
   }
 
   static Stream<Map<String, dynamic>> receiptsDataStream() {
     if (_useDemoMode) {
       return Stream.value(DemoDataService.getReceiptsData());
     }
-    return _db
-        .collection('cafe')
-        .doc('receipts')
-        .snapshots()
-        .map((snap) => snap.data() ?? {});
+    return _snapshots('receipts').map((snap) => snap.data() ?? {});
   }
 
   static Stream<Map<String, dynamic>> debtsDataStream() {
     if (_useDemoMode) {
       return Stream.value(DemoDataService.getDebtsData());
     }
-    return _db
-        .collection('cafe')
-        .doc('debts')
-        .snapshots()
-        .map((snap) => snap.data() ?? {});
+    return _snapshots('debts').map((snap) => snap.data() ?? {});
   }
 
   static Stream<Map<String, dynamic>> wasteDataStream() {
     if (_useDemoMode) {
       return Stream.value(DemoDataService.getWasteData());
     }
-    return _db
-        .collection('cafe')
-        .doc('waste')
-        .snapshots()
-        .map((snap) => snap.data() ?? {});
+    return _snapshots('waste').map((snap) => snap.data() ?? {});
   }
 
   static Stream<Map<String, dynamic>> analyticsDataStream() {
     if (_useDemoMode) {
       return Stream.value(DemoDataService.getAnalyticsData());
     }
-    return _db
-        .collection('cafe')
-        .doc('analytics')
-        .snapshots()
-        .map((snap) => snap.data() ?? {});
+    return _snapshots('analytics').map((snap) => snap.data() ?? {});
   }
 
   static Stream<Map<String, dynamic>> ingredientsDataStream() {
     if (_useDemoMode) {
       return Stream.value(DemoDataService.getIngredientsData());
     }
-    return _db
-        .collection('cafe')
-        .doc('ingredients')
-        .snapshots()
-        .map((snap) => snap.data() ?? {});
+    return _snapshots('ingredients').map((snap) => snap.data() ?? {});
   }
 
   static Stream<Map<String, dynamic>> expensesDataStream() {
     if (_useDemoMode) {
       return Stream.value(const {'list': <Map<String, dynamic>>[]});
     }
-    return _db
-        .collection('cafe')
-        .doc('expenses')
-        .snapshots()
-        .map((snap) => snap.data() ?? {});
+    return _snapshots('expenses').map((snap) => snap.data() ?? {});
   }
 
   static Stream<List<Map<String, dynamic>>> collectionDataStream(
@@ -143,56 +125,56 @@ class FirebaseService {
       // Create a wrapper stream that returns mock snapshots
       return dashboardDataStream().map((data) => _MockDocumentSnapshot(data));
     }
-    return _db.collection('cafe').doc('dashboard').snapshots();
+    return _snapshots('dashboard');
   }
 
   static Stream<dynamic> inventoryStream() {
     if (_useDemoMode) {
       return inventoryDataStream().map((data) => _MockDocumentSnapshot(data));
     }
-    return _db.collection('cafe').doc('inventory').snapshots();
+    return _snapshots('inventory');
   }
 
   static Stream<dynamic> receiptsStream() {
     if (_useDemoMode) {
       return receiptsDataStream().map((data) => _MockDocumentSnapshot(data));
     }
-    return _db.collection('cafe').doc('receipts').snapshots();
+    return _snapshots('receipts');
   }
 
   static Stream<dynamic> debtsStream() {
     if (_useDemoMode) {
       return debtsDataStream().map((data) => _MockDocumentSnapshot(data));
     }
-    return _db.collection('cafe').doc('debts').snapshots();
+    return _snapshots('debts');
   }
 
   static Stream<dynamic> wasteStream() {
     if (_useDemoMode) {
       return wasteDataStream().map((data) => _MockDocumentSnapshot(data));
     }
-    return _db.collection('cafe').doc('waste').snapshots();
+    return _snapshots('waste');
   }
 
   static Stream<dynamic> analyticsStream() {
     if (_useDemoMode) {
       return analyticsDataStream().map((data) => _MockDocumentSnapshot(data));
     }
-    return _db.collection('cafe').doc('analytics').snapshots();
+    return _snapshots('analytics');
   }
 
   static Stream<dynamic> ingredientsStream() {
     if (_useDemoMode) {
       return ingredientsDataStream().map((data) => _MockDocumentSnapshot(data));
     }
-    return _db.collection('cafe').doc('ingredients').snapshots();
+    return _snapshots('ingredients');
   }
 
   static Stream<dynamic> expensesStream() {
     if (_useDemoMode) {
       return expensesDataStream().map((data) => _MockDocumentSnapshot(data));
     }
-    return _db.collection('cafe').doc('expenses').snapshots();
+    return _snapshots('expenses');
   }
 
   // FCM setup
@@ -264,18 +246,36 @@ class FirebaseService {
   static Future<String> _submitReliableRequest(
       String collection, Map<String, dynamic> data) async {
     final reference = _db.collection(collection).doc();
-    await reference.set({
-      ...data,
-      'operation_id': reference.id,
-      'status': 'pending',
-      'request_status': 'pending',
-      'schema_version': 2,
-      'source': 'flutter',
-      'offline_capable': true,
-      'retry_count': 0,
-      'created_at': FieldValue.serverTimestamp(),
-      'updated_at': FieldValue.serverTimestamp(),
-    });
+    Diagnostics.record('request.submit',
+        operation: reference.id,
+        area: collection,
+        item: data['item_id'] is int ? data['item_id'] as int : null,
+        quantity: data['quantity_delta'] is num
+            ? data['quantity_delta'] as num
+            : null);
+    try {
+      await reference.set({
+        ...data,
+        'operation_id': reference.id,
+        'status': 'pending',
+        'request_status': 'pending',
+        'schema_version': 2,
+        'source': 'flutter',
+        'offline_capable': true,
+        'retry_count': 0,
+        'created_at': FieldValue.serverTimestamp(),
+        'updated_at': FieldValue.serverTimestamp(),
+      });
+      Diagnostics.record('request.sent',
+          operation: reference.id, area: collection);
+    } catch (error, stack) {
+      Diagnostics.record('request.error',
+          operation: reference.id,
+          area: collection,
+          error: error,
+          stack: stack);
+      rethrow;
+    }
     return reference.id;
   }
 
@@ -288,9 +288,9 @@ class FirebaseService {
         'failed_count': 0,
       });
     }
-    return _db.collection('cafe').doc('sync_health').snapshots().map(
-          (snapshot) => snapshot.data() ?? {},
-        );
+    return _snapshots('sync_health').map(
+      (snapshot) => snapshot.data() ?? {},
+    );
   }
 
   static Future<List<Map<String, dynamic>>> loadMobileRequestHistory() async {
@@ -332,13 +332,23 @@ class FirebaseService {
 
   static Future<void> retryMobileRequest(
       String collection, String documentId) async {
-    await _db.collection(collection).doc(documentId).set({
-      'status': 'pending',
-      'request_status': 'pending',
-      'error_message': FieldValue.delete(),
-      'retry_count': FieldValue.increment(1),
-      'updated_at': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+    Diagnostics.record('request.retry',
+        operation: documentId, area: collection);
+    try {
+      await _db.collection(collection).doc(documentId).set({
+        'status': 'pending',
+        'request_status': 'pending',
+        'error_message': FieldValue.delete(),
+        'retry_count': FieldValue.increment(1),
+        'updated_at': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      Diagnostics.record('request.sent',
+          operation: documentId, area: collection);
+    } catch (error, stack) {
+      Diagnostics.record('request.error',
+          operation: documentId, area: collection, error: error, stack: stack);
+      rethrow;
+    }
   }
 
   // Helpers

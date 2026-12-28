@@ -30,7 +30,7 @@ def drinks_sold(db, session_id, start, end):
         WHERE r.worker_session_id = ?
           AND datetime(r.date) BETWEEN datetime(?) AND datetime(?)
           AND TRIM(i.category) IN ('مشروبات', 'مشاريب')
-          AND COALESCE(r.status, 'paid') IN ('paid', 'debt')
+          AND COALESCE(r.status, 'paid') IN ('paid', 'debt', 'partial')
     """, (session_id, start, end)).fetchone()[0]
 
 

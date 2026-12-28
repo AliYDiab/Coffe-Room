@@ -63,7 +63,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
               !(type == 'fixed' && stock > 0 && stock <= 10)) {
             return false;
           }
-          if (_filter == 'Out' && !(type == 'fixed' && stock == 0)) {
+          if (_filter == 'Out' && !(type == 'fixed' && item['stock'] != null && stock <= 0)) {
             return false;
           }
           return true;
@@ -156,10 +156,13 @@ class _InventoryScreenState extends State<InventoryScreen> {
     Color stockColor;
 
     if (type == 'recipe') {
-      stockText = 'Infinite recipe';
+      stockText = 'Recipe';
+      stockColor = AppTheme.accent;
+    } else if (stock == null) {
+      stockText = '∞';
       stockColor = AppTheme.accent;
     } else {
-      final s = FirebaseService.asInt(stock);
+      final s = num.tryParse(stock.toString()) ?? 0;
       if (s == 0) {
         stockText = 'Out';
         stockColor = AppTheme.danger;
@@ -386,13 +389,14 @@ class _InventoryScreenState extends State<InventoryScreen> {
     final stockController = TextEditingController(
         text: stockValue == null
             ? ''
-            : FirebaseService.asInt(stockValue).toString());
+            : stockValue.toString());
     final barcodeController =
         TextEditingController(text: item['barcode_value'] as String? ?? '');
     var itemType = item['type'] as String? ?? 'fixed';
     var available = item['available'] == true ||
         item['available'] == 1 ||
         item['available'] == null;
+    final originalAvailable = available;
 
     showModalBottomSheet(
       context: context,
@@ -558,7 +562,12 @@ class _InventoryScreenState extends State<InventoryScreen> {
                             double.tryParse(costController.text.trim()) ?? 0;
                         final stockText = stockController.text.trim();
                         final stock =
-                            stockText.isEmpty ? null : int.tryParse(stockText);
+                            stockText.isEmpty ? null : num.tryParse(stockText);
+                        if (stockText.isNotEmpty &&
+                            (stock == null || !stock.isFinite || stock < 0)) {
+                          _toast('Enter a valid stock quantity');
+                          return;
+                        }
                         if (name.isEmpty || category.isEmpty || price == null) {
                           _toast('Complete name, category, and price');
                           return;
@@ -572,6 +581,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
                           'price': price,
                           'cost': cost,
                           'stock': stock,
+                          'original_stock': stockValue,
+                          'original_available': originalAvailable,
                           'available': available,
                           'type': itemType,
                           'barcode_value': barcodeController.text.trim().isEmpty

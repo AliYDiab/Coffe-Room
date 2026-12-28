@@ -89,9 +89,14 @@ def create_empty_db():
         shutil.rmtree(WORK_DIR)
     WORK_DIR.mkdir()
 
+    import backup_manager
+    previous_base = backup_manager.base_dir
     previous_cwd = Path.cwd()
     sys.path.insert(0, str(ROOT))
     try:
+        if "adb" in sys.modules:
+            raise RuntimeError("Run snapshot creation in a separate process")
+        backup_manager.base_dir = lambda: WORK_DIR
         os.chdir(WORK_DIR)
         adb = importlib.import_module("adb")
         adb.init_db()
@@ -99,6 +104,7 @@ def create_empty_db():
         importlib.import_module("modules.waste").init_waste_tables()
         adb.conn.close()
     finally:
+        backup_manager.base_dir = previous_base
         os.chdir(previous_cwd)
         if str(ROOT) in sys.path:
             sys.path.remove(str(ROOT))

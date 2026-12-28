@@ -5,25 +5,14 @@ def clear(frame):
         
 def get_recipe_stock(cur, item_id):
 
-    cur.execute("""
-        SELECT ii.qty, ing.quantity
+    from stock_control import portions
+    rows = cur.execute("""
+        SELECT SUM(ii.qty), ing.quantity
         FROM item_ingredients ii
-        JOIN ingredients ing ON ii.ingredient_id = ing.id
-        WHERE ii.item_id = ?
-    """, (item_id,))
-
-    recipe = cur.fetchall()
-
-    possible = []
-
-    for needed_qty, available_qty in recipe:
-
-        if needed_qty == 0:
-            continue
-
-        possible.append(available_qty / needed_qty)
-
-    return int(min(possible)) if possible else 0
+        LEFT JOIN ingredients ing ON ii.ingredient_id = ing.id
+        WHERE ii.item_id = ? GROUP BY ii.ingredient_id
+    """, (item_id,)).fetchall()
+    return min((portions(available, needed) for needed, available in rows), default=0)
 
 
 def get_item_stock(cur, item_id, item_type, stock):

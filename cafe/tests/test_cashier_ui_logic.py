@@ -2,6 +2,7 @@ import unittest
 
 from app_config import owner_password
 from modules.cart_layout import calculate_cart_layout, diff_cart_rows
+from modules.cashier_ui import cashier_content_mode
 
 
 class CashierUiLogicTests(unittest.TestCase):
@@ -38,6 +39,13 @@ class CashierUiLogicTests(unittest.TestCase):
     def test_owner_password_defaults_to_1986_and_allows_override(self):
         self.assertEqual(owner_password({}), "1986")
         self.assertEqual(owner_password({"CAFE_OWNER_PASSWORD": "secure"}), "secure")
+
+    def test_empty_product_search_shows_receipts_instead_of_item_buttons(self):
+        self.assertEqual(cashier_content_mode(""), "receipts")
+        self.assertEqual(cashier_content_mode("   "), "receipts")
+
+    def test_product_search_shows_the_item_selector(self):
+        self.assertEqual(cashier_content_mode("latte"), "items")
 
 
 if __name__ == "__main__":

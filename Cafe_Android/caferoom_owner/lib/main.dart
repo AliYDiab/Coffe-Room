@@ -1,3 +1,4 @@
+import 'services/diagnostics.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -52,6 +53,11 @@ void main() async {
         const Settings(persistenceEnabled: true);
     FirebaseMessaging.onBackgroundMessage(_bgMessageHandler);
     firebaseAvailable = true;
+    try {
+      Diagnostics.start(ownerUid);
+    } catch (_) {
+      // Keep using Firebase even when diagnostics cannot start.
+    }
     my_custom_service.FirebaseService.setDemoMode(false);
     debugPrint('[Firebase] Connected successfully');
   } catch (e) {
@@ -457,6 +463,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    Diagnostics.record('screen.open', screen: _idx);
     _setupNotifications();
     _loadAlerts();
     Future.delayed(const Duration(seconds: 4), () {
@@ -472,6 +479,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    Diagnostics.record('lifecycle.${state.name}');
     if (state == AppLifecycleState.resumed &&
         _updateInstallCoordinator.pendingApkPath != null) {
       _resumePendingUpdateInstall();
@@ -643,6 +651,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           }
         }
       }, onError: (error) {
+        Diagnostics.record('alerts.error', error: error);
         debugPrint('Error loading alerts: $error');
       });
     } catch (e) {
@@ -861,7 +870,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
     return InkWell(
       borderRadius: BorderRadius.circular(16),
-      onTap: () => setState(() => _idx = index),
+      onTap: () {
+        Diagnostics.record('screen.open', screen: index);
+        setState(() => _idx = index);
+      },
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         curve: Curves.easeOut,

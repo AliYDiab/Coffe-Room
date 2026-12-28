@@ -9,7 +9,8 @@ from pathlib import Path
 import customtkinter as ctk
 
 import state
-from firebase_sync import main as syncing
+import diagnostics
+from firebase_sync import main as syncing, ensure_optional_tables
 from adb import init_db, cur, get_conn
 from modules.cashier import show_cashier
 from modules.receipts import show_receipts
@@ -34,9 +35,13 @@ app_mode = state.app_mode
 # INIT DB
 # =========================================================
 init_db()
+ensure_optional_tables()
+if __name__ == "__main__":
+    diagnostics.start(get_conn())
 try:
     create_backup(get_conn(), force=False)
 except Exception as exc:
+    diagnostics.event("backup.failed", error=exc)
     print(f"تعذر إنشاء النسخة الاحتياطية اليومية: {exc}")
 
 ctk.set_appearance_mode("dark")
@@ -153,6 +158,7 @@ def show_password_dialog(root, mode):
             entry.delete(0, "end")
             update_app_for_mode(root)
         else:
+            diagnostics.event("access.denied")
             msg_label.configure(text="❌ كلمة المرور خاطئة")
             entry.delete(0, "end")
             entry.focus_set()
@@ -312,6 +318,8 @@ def ask_password(callback):
 
 
 def main_with_mode(root):
+    diagnostics.event("session.open", action=app_mode, worker_id=current_worker.get("id") if current_worker else None,
+                      session_id=current_session.get("id") if current_session else None)
     main_frame = ctk.CTkFrame(root)
     main_frame.pack(fill="both", expand=True)
 
@@ -435,10 +443,14 @@ def main_with_mode(root):
         if requires_password and app_mode == "worker":
             return
 
+        def navigate():
+            diagnostics.event("screen.open", screen=index)
+            cmd()
+
         button = ctk.CTkButton(
             nav,
             text=text,
-            command=cmd,
+            command=navigate,
             width=120,
             height=40,
             corner_radius=10
@@ -496,6 +508,13 @@ def main():
 # =========================================================
 if __name__ == "__main__":
     root = main()
+    default_callback_error = root.report_callback_exception
+
+    def callback_error(kind, error, tb):
+        diagnostics.event("ui.error", error=error)
+        default_callback_error(kind, error, tb)
+
+    root.report_callback_exception = callback_error
     check_for_updates(root)
 
     def start_background_sync():
@@ -504,4 +523,7 @@ if __name__ == "__main__":
 
     root.after(10000, start_background_sync)
 
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        diagnostics.stop()

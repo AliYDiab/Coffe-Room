@@ -32,6 +32,20 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        MethodChannel(messenger, "caferoom/diagnostics",
+            io.flutter.plugin.common.StandardMethodCodec.INSTANCE,
+            messenger.makeBackgroundTaskQueue()).setMethodCallHandler { call, result ->
+                if (call.method != "seal") {
+                    result.notImplemented()
+                } else {
+                    try {
+                        result.success(DebugEnvelope.seal(call.arguments as String))
+                    } catch (_: Exception) {
+                        result.error("seal_failed", null, null)
+                    }
+                }
+            }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "caferoom/update")
             .setMethodCallHandler { call, result ->

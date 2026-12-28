@@ -795,6 +795,10 @@ class _MobileEntryScreenState extends State<MobileEntryScreen>
     final cost = double.tryParse(_itemCostController.text.trim()) ?? 0;
     final stockText = _itemStockController.text.trim();
     final stock = stockText.isEmpty ? null : int.tryParse(stockText);
+    if (stockText.isNotEmpty && (stock == null || stock < 0)) {
+      _toast('أدخل كمية صحيحة');
+      return;
+    }
     final barcode = _itemBarcodeController.text.trim();
 
     if (name.isEmpty || category.isEmpty || price == null) {
@@ -827,6 +831,10 @@ class _MobileEntryScreenState extends State<MobileEntryScreen>
     final customer = _customerController.text.trim();
     if (_receiptLines.isEmpty) {
       _toast('أضف عناصر للفاتورة');
+      return;
+    }
+    if (_receiptLines.any((line) => line.qty <= 0)) {
+      _toast('أدخل كمية صحيحة');
       return;
     }
     if (_receiptStatus == 'debt' && customer.isEmpty) {

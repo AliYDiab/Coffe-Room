@@ -1,8 +1,11 @@
+import diagnostics
 import customtkinter as ctk
 from tkinter import messagebox
 from datetime import datetime
 from adb import cur, conn, create_sync_triggers
 from utils import clear
+from stock_control import deduct, StockError
+import math
 
 
 # =====================================================
@@ -396,7 +399,7 @@ def open_add_waste_panel(root, refresh_callback):
 
         try:
             qty = float(qty_entry.get())
-            if qty <= 0:
+            if not math.isfinite(qty) or qty <= 0:
                 raise ValueError
         except:
             messagebox.showwarning("تنبيه", "أدخل كمية صحيحة")
@@ -404,13 +407,18 @@ def open_add_waste_panel(root, refresh_callback):
 
         reason = reason_var.get().strip() or None
 
-        # log waste
-        cur.execute("""
-            INSERT INTO waste_log (item_id, item_name, quantity, reason, logged_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (item_id, item_name, qty, reason, datetime.now().isoformat()))
-
-        conn.commit()
+        try:
+            with conn:
+                cur.execute("""
+                    INSERT INTO waste_log (item_id, item_name, quantity, reason, logged_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (item_id, item_name, qty, reason, datetime.now().isoformat()))
+                if item_id is not None:
+                    deduct(cur, item_id, qty)
+        except StockError as exc:
+            diagnostics.event("waste.error", error=exc)
+            messagebox.showwarning("تنبيه", str(exc))
+            return
         panel.destroy()
         refresh_callback()
 

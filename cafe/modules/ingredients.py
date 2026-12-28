@@ -1,3 +1,5 @@
+from stock_control import history_position, tag_restock
+import math
 from tkinter import messagebox
 import customtkinter as ctk
 from adb import cur ,conn
@@ -138,9 +140,11 @@ def open_ingredient_panel(root):
         try:
             qty = float(qty_entry.get())
             cost1 = float(cost_entry.get())
-            cost = cost1 / qty 
-            print(cost)
-        except:
+            if not math.isfinite(qty) or qty <= 0 or not math.isfinite(cost1) or cost1 < 0:
+                raise ValueError
+            cost = cost1 / qty
+        except ValueError:
+            messagebox.showwarning("تنبيه", "تحقق من الكمية والتكلفة")
             return
 
         cur.execute("""
@@ -221,17 +225,23 @@ def open_restock_ingredient_panel(root):
 
         try:
             qty = float(qty_entry.get())
-        except:
+            if not math.isfinite(qty) or qty <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("تنبيه", "أدخل كمية صحيحة")
             return
 
-        cur.execute("""
-            UPDATE ingredients
-            SET 
-                quantity = quantity + ?
-            WHERE id=?
-        """, (qty, selected["id"]))
+        with conn:
+            cur.execute("BEGIN IMMEDIATE")
+            start = history_position(cur)
+            cur.execute("""
+                UPDATE ingredients
+                SET 
+                    quantity = quantity + ?
+                WHERE id=?
+            """, (qty, selected["id"]))
 
-        conn.commit()
+            tag_restock(cur, start)
         panel.destroy()
 
     ctk.CTkButton(
@@ -306,7 +316,10 @@ def open_change_price_panel(root):
                     """, (selected["id"],))
         row = cur.fetchone()
         qty = row[0] if row else 0
-        new_price = new_price1 / qty 
+        if qty <= 0 or not math.isfinite(new_price1) or new_price1 < 0:
+            messagebox.showwarning("تنبيه", "تحقق من الكمية والتكلفة")
+            return
+        new_price = new_price1 / qty
         
         
         cur.execute("""

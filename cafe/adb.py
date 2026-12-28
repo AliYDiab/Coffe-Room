@@ -1,7 +1,10 @@
 import sqlite3
 from datetime import datetime, timedelta
 
-conn = sqlite3.connect("cafe.db", check_same_thread=False)
+from backup_manager import base_dir
+from stock_control import init_history
+
+conn = sqlite3.connect(base_dir() / "cafe.db", check_same_thread=False, timeout=10)
 
 
 def get_business_date(dt=None):
@@ -1265,6 +1268,29 @@ CREATE TABLE IF NOT EXISTS sync_queue (
     )
     """)
 
+    line_columns = {row[1] for row in cur.execute("PRAGMA table_info(receipt_items)")}
+    for field, column_type in (("cost", "REAL"), ("item_id", "INTEGER")):
+        if field not in line_columns:
+            cur.execute(f"ALTER TABLE receipt_items ADD COLUMN {field} {column_type}")
+    # Older shift reports are still uploaded alongside daily worker sessions.
+    cur.execute("""CREATE TABLE IF NOT EXISTS shift_schedules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+        shift_type TEXT NOT NULL CHECK(shift_type IN ('morning','night')),
+        start_hour INTEGER NOT NULL, end_hour INTEGER NOT NULL, allowed_workers TEXT,
+        is_active BOOLEAN DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS shift_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        schedule_id INTEGER NOT NULL REFERENCES shift_schedules(id),
+        worker_id INTEGER NOT NULL REFERENCES workers(id), date TEXT NOT NULL,
+        start_time TEXT NOT NULL, end_time TEXT,
+        status TEXT DEFAULT 'active' CHECK(status IN ('active','completed')),
+        total_sales REAL DEFAULT 0, total_revenue REAL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    ensure_shift_columns()
+    ensure_shift_worker_memberships()
+    init_history(conn)
     ensure_worker_accounting_columns()
     migrate_receipts_to_worker_days()
     ensure_barcode_column()

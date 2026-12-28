@@ -49,3 +49,6 @@ Qr_codes/
 .agents/
 .devin/
 CafeRoom-update-error.log
+
+debug-v1.sqlite*
+*.dpapi

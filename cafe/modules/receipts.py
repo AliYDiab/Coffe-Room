@@ -1,7 +1,10 @@
+import diagnostics
 import customtkinter as ctk
 from tkinter import messagebox
 from adb import cur, conn
 from utils import clear
+from stock_control import deduct, restore_line, edit_line, StockError
+import sqlite3
 from modules.barcode_scanner import (
     install_global_key_handlers,
     remove_scanned_text_from_focused_input,
@@ -45,6 +48,23 @@ def load_product_options(search_text="", limit=80):
             (limit,),
         )
     return cur.fetchall()
+
+
+def update_receipt_total(cursor, rid):
+    total = cursor.execute("SELECT COALESCE(SUM(qty*price),0) FROM receipt_items WHERE receipt_id=?",
+                           (rid,)).fetchone()[0]
+    debt = cursor.execute("SELECT id,amount,paid FROM debts WHERE receipt_id=?", (rid,)).fetchone()
+    if debt and debt[1] != total:
+        if debt[2] > total:
+            raise StockError("لا يمكن تعديل المبلغ بما يتعارض مع الدفعات المسجلة")
+        cursor.execute("UPDATE debts SET amount=? WHERE id=?", (total, debt[0]))
+        if total == debt[2]:
+            cursor.execute("UPDATE receipts SET status='paid',income_date=? WHERE id=?",
+                           (datetime.now().isoformat(), rid))
+        else:
+            cursor.execute("UPDATE receipts SET status=?,income_date=NULL WHERE id=?",
+                           ("partial" if debt[2] else "debt", rid))
+    cursor.execute("UPDATE receipts SET total=? WHERE id=?", (total, rid))
 
 
 def show_receipts(main, owner_mode=False):
@@ -192,56 +212,13 @@ def show_receipts(main, owner_mode=False):
                     "created_at": firestore.SERVER_TIMESTAMP,
                 })
             except BaseException as exc:
+                diagnostics.event("receipt.error", error=exc)
                 print(f"[NOTIF ERROR] Worker receipt notification failed: {exc}")
 
         Thread(target=send_worker_notification, daemon=True).start()
 
     def restore_receipt_item_stock(receipt_item_id):
-        cur.execute("""
-            SELECT item_id, name, qty
-            FROM receipt_items
-            WHERE id=?
-        """, (receipt_item_id,))
-        row = cur.fetchone()
-        if not row:
-            return
-
-        item_id, item_name, qty = row
-        if qty is None:
-            return
-
-        if item_id is not None:
-            cur.execute("SELECT stock FROM items WHERE id=?", (item_id,))
-            item_row = cur.fetchone()
-            if item_row:
-                if item_row[0] is None:
-                    return
-                cur.execute("""
-                    UPDATE items
-                    SET
-                        stock = stock + ?,
-                        available = 1
-                    WHERE id=?
-                """, (qty, item_id))
-                return
-
-        if item_name:
-            cur.execute("""
-                SELECT id
-                FROM items
-                WHERE name=? AND stock IS NOT NULL
-                ORDER BY id
-                LIMIT 1
-            """, (item_name,))
-            match = cur.fetchone()
-            if match:
-                cur.execute("""
-                    UPDATE items
-                    SET
-                        stock = stock + ?,
-                        available = 1
-                    WHERE id=?
-                """, (qty, match[0]))
+        restore_line(cur, receipt_item_id)
 
     def restore_receipt_stock(receipt_id):
         cur.execute("""
@@ -521,27 +498,25 @@ def show_receipts(main, owner_mode=False):
             show_receipt_details(rid)
 
         def recalculate_receipt_total():
-            cur.execute(
-                "SELECT COALESCE(SUM(qty * price), 0) FROM receipt_items WHERE receipt_id=?",
-                (rid,)
-            )
-            new_total = cur.fetchone()[0] or 0
-            cur.execute("UPDATE receipts SET total=? WHERE id=?", (new_total, rid))
-            conn.commit()
-            return new_total
+            update_receipt_total(cur, rid)
 
         def delete_receipt():
             if not messagebox.askyesno("Confirm", f"Delete receipt #{rid}?", parent=detail):
                 return
-            notify_worker_receipt_change("deleted", rid)
-            restore_receipt_stock(rid)
-            cur.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
             try:
-                cur.execute("DELETE FROM debts WHERE receipt_id=?", (rid,))
-            except Exception:
-                pass
-            cur.execute("DELETE FROM receipts WHERE id=?", (rid,))
-            conn.commit()
+                with conn:
+                    cur.execute("BEGIN IMMEDIATE")
+                    restore_receipt_stock(rid)
+                    cur.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
+                    if cur.execute("SELECT 1 FROM debts WHERE receipt_id=? AND paid>0", (rid,)).fetchone():
+                        raise StockError("لا يمكن حذف فاتورة مرتبطة بدفعات مسجلة")
+                    cur.execute("DELETE FROM debts WHERE receipt_id=?", (rid,))
+                    cur.execute("DELETE FROM receipts WHERE id=?", (rid,))
+                notify_worker_receipt_change("deleted", rid)
+            except (StockError, sqlite3.Error) as exc:
+                diagnostics.event("receipt.error", error=exc)
+                messagebox.showwarning("Warning", str(exc))
+                return
             detail.destroy()
             show_receipts(main, owner_mode)
 
@@ -567,12 +542,15 @@ def show_receipts(main, owner_mode=False):
                 except Exception:
                     messagebox.showwarning("Warning", "Enter valid quantity and price.", parent=win)
                     return
-                cur.execute(
-                    "UPDATE receipt_items SET qty=?, price=? WHERE id=?",
-                    (qty, price, receipt_item_id)
-                )
-                recalculate_receipt_total()
-                conn.commit()
+                try:
+                    with conn:
+                        cur.execute("BEGIN IMMEDIATE")
+                        edit_line(cur, receipt_item_id, qty, price)
+                        recalculate_receipt_total()
+                except (StockError, sqlite3.Error) as exc:
+                    diagnostics.event("receipt.error", error=exc)
+                    messagebox.showwarning("Warning", str(exc))
+                    return
                 notify_worker_receipt_change(
                     "edited item in",
                     rid,
@@ -588,10 +566,16 @@ def show_receipts(main, owner_mode=False):
         def remove_receipt_item(receipt_item_id):
             if not messagebox.askyesno("Confirm", "Remove this item from the receipt?", parent=detail):
                 return
-            restore_receipt_item_stock(receipt_item_id)
-            cur.execute("DELETE FROM receipt_items WHERE id=?", (receipt_item_id,))
-            recalculate_receipt_total()
-            conn.commit()
+            try:
+                with conn:
+                    cur.execute("BEGIN IMMEDIATE")
+                    restore_receipt_item_stock(receipt_item_id)
+                    cur.execute("DELETE FROM receipt_items WHERE id=?", (receipt_item_id,))
+                    recalculate_receipt_total()
+            except (StockError, sqlite3.Error) as exc:
+                diagnostics.event("receipt.error", error=exc)
+                messagebox.showwarning("Warning", str(exc))
+                return
             notify_worker_receipt_change("removed item from", rid, f"item row #{receipt_item_id}")
             refresh_details()
 
@@ -652,12 +636,19 @@ def show_receipts(main, owner_mode=False):
                     messagebox.showwarning("Warning", "Select an item.", parent=win)
                     return
                 item_id, name, price, cost = product_by_label[product_var.get()]
-                cur.execute(
-                    "INSERT INTO receipt_items (receipt_id, item_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)",
-                    (rid, item_id, name, qty, price, cost or 0)
-                )
-                recalculate_receipt_total()
-                conn.commit()
+                try:
+                    with conn:
+                        cur.execute("BEGIN IMMEDIATE")
+                        cur.execute(
+                            "INSERT INTO receipt_items (receipt_id, item_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)",
+                            (rid, item_id, name, qty, price, cost or 0)
+                        )
+                        deduct(cur, item_id, qty, cur.lastrowid)
+                        recalculate_receipt_total()
+                except (StockError, sqlite3.Error) as exc:
+                    diagnostics.event("receipt.error", error=exc)
+                    messagebox.showwarning("Warning", str(exc))
+                    return
                 notify_worker_receipt_change("added item to", rid, f"{name} x{qty:g}")
                 win.destroy()
                 refresh_details()
@@ -805,14 +796,7 @@ def show_receipts(main, owner_mode=False):
         time_, total, worker_name = receipt
 
         def recalculate_receipt_total():
-            cur.execute(
-                "SELECT COALESCE(SUM(qty * price), 0) FROM receipt_items WHERE receipt_id=?",
-                (rid,)
-            )
-            new_total = cur.fetchone()[0] or 0
-            cur.execute("UPDATE receipts SET total=? WHERE id=?", (new_total, rid))
-            conn.commit()
-            return new_total
+            update_receipt_total(cur, rid)
 
         def refresh_current():
             render_receipt_detail_panel(parent, rid, after_change)
@@ -820,15 +804,20 @@ def show_receipts(main, owner_mode=False):
         def delete_receipt():
             if not messagebox.askyesno("Confirm", f"Delete receipt #{rid}?", parent=parent):
                 return
-            notify_worker_receipt_change("deleted", rid)
-            restore_receipt_stock(rid)
-            cur.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
             try:
-                cur.execute("DELETE FROM debts WHERE receipt_id=?", (rid,))
-            except Exception:
-                pass
-            cur.execute("DELETE FROM receipts WHERE id=?", (rid,))
-            conn.commit()
+                with conn:
+                    cur.execute("BEGIN IMMEDIATE")
+                    restore_receipt_stock(rid)
+                    cur.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
+                    if cur.execute("SELECT 1 FROM debts WHERE receipt_id=? AND paid>0", (rid,)).fetchone():
+                        raise StockError("لا يمكن حذف فاتورة مرتبطة بدفعات مسجلة")
+                    cur.execute("DELETE FROM debts WHERE receipt_id=?", (rid,))
+                    cur.execute("DELETE FROM receipts WHERE id=?", (rid,))
+                notify_worker_receipt_change("deleted", rid)
+            except (StockError, sqlite3.Error) as exc:
+                diagnostics.event("receipt.error", error=exc)
+                messagebox.showwarning("Warning", str(exc))
+                return
             after_change(None)
 
         def edit_receipt_item(receipt_item_id, current_qty, current_price):
@@ -853,12 +842,15 @@ def show_receipts(main, owner_mode=False):
                 except Exception:
                     messagebox.showwarning("Warning", "Enter valid quantity and price.", parent=win)
                     return
-                cur.execute(
-                    "UPDATE receipt_items SET qty=?, price=? WHERE id=?",
-                    (qty, price, receipt_item_id)
-                )
-                recalculate_receipt_total()
-                conn.commit()
+                try:
+                    with conn:
+                        cur.execute("BEGIN IMMEDIATE")
+                        edit_line(cur, receipt_item_id, qty, price)
+                        recalculate_receipt_total()
+                except (StockError, sqlite3.Error) as exc:
+                    diagnostics.event("receipt.error", error=exc)
+                    messagebox.showwarning("Warning", str(exc))
+                    return
                 notify_worker_receipt_change(
                     "edited item in",
                     rid,
@@ -874,10 +866,16 @@ def show_receipts(main, owner_mode=False):
         def remove_receipt_item(receipt_item_id):
             if not messagebox.askyesno("Confirm", "Remove this item from the receipt?", parent=parent):
                 return
-            restore_receipt_item_stock(receipt_item_id)
-            cur.execute("DELETE FROM receipt_items WHERE id=?", (receipt_item_id,))
-            recalculate_receipt_total()
-            conn.commit()
+            try:
+                with conn:
+                    cur.execute("BEGIN IMMEDIATE")
+                    restore_receipt_item_stock(receipt_item_id)
+                    cur.execute("DELETE FROM receipt_items WHERE id=?", (receipt_item_id,))
+                    recalculate_receipt_total()
+            except (StockError, sqlite3.Error) as exc:
+                diagnostics.event("receipt.error", error=exc)
+                messagebox.showwarning("Warning", str(exc))
+                return
             notify_worker_receipt_change("removed item from", rid, f"item row #{receipt_item_id}")
             after_change(rid)
 
@@ -938,12 +936,19 @@ def show_receipts(main, owner_mode=False):
                     messagebox.showwarning("Warning", "Select an item.", parent=win)
                     return
                 item_id, name, price, cost = product_by_label[product_var.get()]
-                cur.execute(
-                    "INSERT INTO receipt_items (receipt_id, item_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)",
-                    (rid, item_id, name, qty, price, cost or 0)
-                )
-                recalculate_receipt_total()
-                conn.commit()
+                try:
+                    with conn:
+                        cur.execute("BEGIN IMMEDIATE")
+                        cur.execute(
+                            "INSERT INTO receipt_items (receipt_id, item_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)",
+                            (rid, item_id, name, qty, price, cost or 0)
+                        )
+                        deduct(cur, item_id, qty, cur.lastrowid)
+                        recalculate_receipt_total()
+                except (StockError, sqlite3.Error) as exc:
+                    diagnostics.event("receipt.error", error=exc)
+                    messagebox.showwarning("Warning", str(exc))
+                    return
                 notify_worker_receipt_change("added item to", rid, f"{name} x{qty:g}")
                 win.destroy()
                 after_change(rid)
@@ -1123,23 +1128,30 @@ def show_receipts(main, owner_mode=False):
             worker_session_id = current_session.get("id") if current_session else None
             notification_watermark = sync_queue_watermark(conn)
 
-            if {"worker_id", "worker_session_id", "income_date", "status"}.issubset(receipt_cols):
-                cur.execute(
-                    "INSERT INTO receipts (date, total, status, worker_id, worker_session_id, income_date) VALUES (?, ?, 'paid', ?, ?, ?)",
-                    (receipt_time, total, worker_id, worker_session_id, receipt_time)
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO receipts (date, total) VALUES (?, ?)",
-                    (receipt_time, total)
-                )
-            receipt_id = cur.lastrowid
-            cur.execute(
-                "INSERT INTO receipt_items (receipt_id, item_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)",
-                (receipt_id, item_id, name, qty, price, cost or 0)
-            )
-            suppress_notifications_since(conn, notification_watermark)
-            conn.commit()
+            try:
+                with conn:
+                    cur.execute("BEGIN IMMEDIATE")
+                    if {"worker_id", "worker_session_id", "income_date", "status"}.issubset(receipt_cols):
+                        cur.execute(
+                            "INSERT INTO receipts (date, total, status, worker_id, worker_session_id, income_date) VALUES (?, ?, 'paid', ?, ?, ?)",
+                            (receipt_time, total, worker_id, worker_session_id, receipt_time)
+                        )
+                    else:
+                        cur.execute(
+                            "INSERT INTO receipts (date, total) VALUES (?, ?)",
+                            (receipt_time, total)
+                        )
+                    receipt_id = cur.lastrowid
+                    cur.execute(
+                        "INSERT INTO receipt_items (receipt_id, item_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)",
+                        (receipt_id, item_id, name, qty, price, cost or 0)
+                    )
+                    deduct(cur, item_id, qty, cur.lastrowid)
+                    suppress_notifications_since(conn, notification_watermark)
+            except (StockError, sqlite3.Error) as exc:
+                diagnostics.event("receipt.error", error=exc)
+                messagebox.showwarning("Warning", str(exc))
+                return
             win.destroy()
             if after_created:
                 after_created(receipt_id)

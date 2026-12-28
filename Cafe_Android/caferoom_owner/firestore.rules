@@ -51,6 +51,18 @@ service cloud.firestore {
       allow read, write: if isOwner();
     }
 
+    match /private_debug_v1/{batchId} {
+      allow create: if isOwner()
+        && request.resource.data.keys().hasOnly(['source', 'format', 'received', 'payload'])
+        && request.resource.data.source == 'android'
+        && request.resource.data.format == 1
+        && request.resource.data.received == request.time
+        && request.resource.data.payload is string
+        && request.resource.data.payload.size() >= 552
+        && request.resource.data.payload.size() <= 131072;
+      allow read, update, delete: if false;
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

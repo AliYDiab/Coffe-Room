@@ -1,5 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from PyInstaller.utils.hooks import collect_data_files
+
 block_cipher = None
 
 a = Analysis(
@@ -10,13 +12,13 @@ a = Analysis(
         ('CoffeRoom.ico', '.'),
         ('coffee_theme.json', '.'),
         ('state.py', '.'),
-        ('modules', 'modules'),
         ('static', 'static'),
-        ('barcodes', 'barcodes'),
-        ('Qr_codes', 'Qr_codes'),
-    ],
+    ] + collect_data_files('customtkinter') + collect_data_files('barcode'),
     hiddenimports=[
         'customtkinter',
+        'barcode',
+        'barcode.writer',
+        'xlsxwriter',
         'firebase_admin',
         'firebase_admin.credentials',
         'firebase_admin.firestore',

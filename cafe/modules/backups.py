@@ -1,3 +1,4 @@
+import diagnostics
 import customtkinter as ctk
 from tkinter import messagebox
 
@@ -64,9 +65,11 @@ def show_backups(main, refresh_callback=None):
     def make_backup():
         try:
             path = create_backup(conn, force=True)
+            diagnostics.event("backup.created")
             reload_list()
             messagebox.showinfo("تم", f"تم إنشاء النسخة الاحتياطية:\n{path.name}")
         except Exception as exc:
+            diagnostics.event("backup.failed", error=exc)
             messagebox.showerror("خطأ", f"تعذر إنشاء النسخة الاحتياطية:\n{exc}")
 
     def restore_selected(path):
@@ -80,11 +83,14 @@ def show_backups(main, refresh_callback=None):
         try:
             restore_backup(path, conn)
             init_db()
+            diagnostics.reinstall(conn)
+            diagnostics.event("backup.restored")
             reload_list()
             messagebox.showinfo("تم", "تمت استعادة قاعدة البيانات بنجاح.")
             if refresh_callback:
                 refresh_callback()
         except Exception as exc:
+            diagnostics.event("backup.failed", error=exc)
             messagebox.showerror("خطأ", f"تعذرت الاستعادة:\n{exc}")
 
     ctk.CTkButton(

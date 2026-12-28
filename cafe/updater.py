@@ -1,4 +1,5 @@
 import os
+import diagnostics
 import shutil
 import subprocess
 import sys
@@ -53,9 +54,10 @@ def _check_for_updates_worker(root, silent):
 
         _run_on_ui(root, lambda: _ask_to_install_update(root, latest, asset, release))
     except Exception as exc:
+        diagnostics.event("updater.check_error", error=exc)
         print("Updater error:", exc)
         if not silent:
-            _run_on_ui(root, lambda: messagebox.showerror(
+            _run_on_ui(root, lambda exc=exc: messagebox.showerror(
                 "Update Error",
                 f"Could not check for updates:\n{exc}",
             ))
@@ -327,11 +329,12 @@ def _download_and_prepare_update(root, latest, asset, dialog=None):
         else:
             _start_update_and_exit(root, latest, script)
     except Exception as exc:
+        diagnostics.event("updater.install_error", error=exc)
         print("Update install error:", exc)
         if dialog:
             _update_dialog(dialog, "error", f"Could not install the update:\n{exc}", None)
         else:
-            _run_on_ui(root, lambda: messagebox.showerror(
+            _run_on_ui(root, lambda exc=exc: messagebox.showerror(
                 "Update Error",
                 f"Could not install the update:\n{exc}",
             ))

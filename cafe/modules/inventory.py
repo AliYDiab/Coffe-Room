@@ -1,3 +1,5 @@
+import diagnostics
+from stock_control import history_position, tag_restock
 import customtkinter as ctk
 from tkinter import messagebox
 from adb import cur, conn
@@ -158,6 +160,7 @@ def show_inventory(main, refresh_callback, owner_mode=False):
             try:
                 push_all_database_to_firestore()
             except Exception as exc:
+                diagnostics.event("inventory.error", error=exc)
                 error_message = str(exc)
                 main.after(0, lambda message=error_message: finish_upload(False, message))
                 return
@@ -282,6 +285,7 @@ def show_inventory(main, refresh_callback, owner_mode=False):
                     "created_at": firestore.SERVER_TIMESTAMP,
                 })
             except Exception as exc:
+                diagnostics.event("inventory.error", error=exc)
                 print(f"[NOTIF ERROR] Inventory edit notification failed: {exc}")
 
         Thread(target=send_worker_edit_notification, daemon=True).start()
@@ -484,7 +488,9 @@ def show_inventory(main, refresh_callback, owner_mode=False):
 
             if stock_mode.get() == "limited":
                 try:
-                    stock = int(stock_entry.get())
+                    stock = float(stock_entry.get())
+                    if not 0 <= stock < float("inf"):
+                        raise ValueError
                 except:
                     messagebox.showwarning(
                         "تنبيه",
@@ -518,22 +524,26 @@ def show_inventory(main, refresh_callback, owner_mode=False):
                     category = ?,
                     price = ?,
                     cost = ?,
-                    stock = ?,
+                    stock = CASE WHEN ? THEN ? ELSE stock END,
                     available = ?,
                     barcode_value = ?,
                     type = ?
-                WHERE id = ?
+                WHERE id = ? AND (? OR stock IS ?)
             """, (
                 name,
                 category_var.get(),
                 price,
                 cost,
-                stock,
+                stock != current_stock, stock,
                 int(available_var.get()),
                 barcode,
                 type_var.get(),
-                item_id
+                item_id, stock == current_stock, current_stock
             ))
+            if cur.rowcount != 1:
+                conn.rollback()
+                messagebox.showwarning("تنبيه", "تغير المخزون. أعد فتح العنصر.")
+                return
 
             conn.commit()
 
@@ -904,9 +914,12 @@ def open_item_step2(root, category, refresh_callback, owner_mode=False):
                     selected_ingredients.pop(iid, None)
                     return
                 try:
-                    selected_ingredients[iid] = float(val)
-                except:
-                    pass
+                    value = float(val)
+                    if not 0 < value < float("inf"):
+                        raise ValueError
+                    selected_ingredients[iid] = value
+                except ValueError:
+                    selected_ingredients[iid] = None
 
             qty_entry.bind("<KeyRelease>", bind)
 
@@ -955,7 +968,13 @@ def open_item_step2(root, category, refresh_callback, owner_mode=False):
             except:
                 return
             stock_text = stock_entry.get().strip()
-            stock_value = None if stock_text == "" else int(stock_text)
+            try:
+                stock_value = None if stock_text == "" else int(stock_text)
+                if stock_value is not None and stock_value < 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning("تنبيه", "أدخل كمية صحيحة")
+                return
 
             cur.execute("""
                 INSERT INTO items (name, category, price, cost, type, stock, available, barcode_value)
@@ -963,7 +982,8 @@ def open_item_step2(root, category, refresh_callback, owner_mode=False):
             """, (name, category, price, cost, "fixed", stock_value, barcode_value))
 
         else:
-            if not selected_ingredients:
+            if not selected_ingredients or None in selected_ingredients.values():
+                messagebox.showwarning("تنبيه", "تحقق من كميات المكونات")
                 return
             price_text = price_entry.get().strip()
             if not price_text:
@@ -1181,48 +1201,51 @@ def open_restock_panel(main, refresh_callback, owner_mode=False, initial_item_id
             if not confirm_cost_not_higher_than_price(effective_price, effective_cost):
                 return
 
-        if item_type == "fixed":
-            cur.execute("""
-                UPDATE items
-                SET
-                    stock = CASE WHEN stock IS NULL THEN NULL ELSE stock + ? END,
-                    available = CASE WHEN stock IS NULL THEN 1 WHEN stock + ? > 0 THEN 1 ELSE 0 END
-                WHERE id=?
-            """, (qty, qty, item_id))
-        else:
-            cur.execute("SELECT ingredient_id, qty FROM item_ingredients WHERE item_id=?", (item_id,))
-            recipe = cur.fetchall()
-            if not recipe:
-                messagebox.showwarning("تنبيه", "هذا العنصر لا يملك وصفة محفوظة")
-                return
-            for ing_id, per_item_qty in recipe:
+        with conn:
+            cur.execute("BEGIN IMMEDIATE")
+            start = history_position(cur)
+            if item_type == "fixed":
+                cur.execute("""
+                    UPDATE items
+                    SET
+                        stock = CASE WHEN stock IS NULL THEN NULL ELSE stock + ? END,
+                        available = CASE WHEN stock IS NULL THEN 1 WHEN stock + ? > 0 THEN 1 ELSE 0 END
+                    WHERE id=?
+                """, (qty, qty, item_id))
+            else:
+                cur.execute("SELECT ingredient_id, qty FROM item_ingredients WHERE item_id=?", (item_id,))
+                recipe = cur.fetchall()
+                if not recipe:
+                    messagebox.showwarning("تنبيه", "هذا العنصر لا يملك وصفة محفوظة")
+                    return
+                for ing_id, per_item_qty in recipe:
+                    cur.execute(
+                        "UPDATE ingredients SET quantity = quantity + ? WHERE id=?",
+                        (qty * per_item_qty, ing_id)
+                    )
+                cur.execute("SELECT stock FROM items WHERE id=?", (item_id,))
+                stock = cur.fetchone()[0]
+                available_qty = get_item_stock(cur, item_id, "recipe", stock)
+                cur.execute("""
+                    UPDATE items SET available = CASE WHEN ? > 0 THEN 1 ELSE 0 END WHERE id=?
+                """, (available_qty if available_qty is not None else 1, item_id))
+
+            update_fields = []
+            update_params = []
+            if new_price is not None:
+                update_fields.append("price=?")
+                update_params.append(new_price)
+            if new_cost is not None:
+                update_fields.append("cost=?")
+                update_params.append(new_cost)
+            if update_fields:
+                update_params.append(item_id)
                 cur.execute(
-                    "UPDATE ingredients SET quantity = quantity + ? WHERE id=?",
-                    (qty * per_item_qty, ing_id)
+                    f"UPDATE items SET {', '.join(update_fields)} WHERE id=?",
+                    update_params
                 )
-            cur.execute("SELECT stock FROM items WHERE id=?", (item_id,))
-            stock = cur.fetchone()[0]
-            available_qty = get_item_stock(cur, item_id, "recipe", stock)
-            cur.execute("""
-                UPDATE items SET available = CASE WHEN ? > 0 THEN 1 ELSE 0 END WHERE id=?
-            """, (available_qty if available_qty is not None else 1, item_id))
 
-        update_fields = []
-        update_params = []
-        if new_price is not None:
-            update_fields.append("price=?")
-            update_params.append(new_price)
-        if new_cost is not None:
-            update_fields.append("cost=?")
-            update_params.append(new_cost)
-        if update_fields:
-            update_params.append(item_id)
-            cur.execute(
-                f"UPDATE items SET {', '.join(update_fields)} WHERE id=?",
-                update_params
-            )
-
-        conn.commit()
+            tag_restock(cur, start)
         win.destroy()
         show_inventory(main, refresh_callback, owner_mode)
 

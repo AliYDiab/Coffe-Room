@@ -35,6 +35,9 @@ def test_shift_close_exports_individual_prices_and_stages_owner_report(monkeypat
         start, end = "2026-11-18T08:00", "2026-11-18T18:00"
         assert [row[0] for row in session_receipts(db, 1, start, end)] == [2]
         assert drinks_sold(db, 1, start, end) == 2
+        db.execute("UPDATE receipts SET status='partial' WHERE id=2")
+        assert drinks_sold(db, 1, start, end) == 2
+        db.execute("UPDATE receipts SET status='paid' WHERE id=2")
         monkeypatch.setattr(adb, "conn", db)
         monkeypatch.setattr(adb, "cur", db.cursor())
         file = adb.end_worker_session(1, datetime.fromisoformat(end), export_dir=tmp_path)

@@ -1,3 +1,4 @@
+import diagnostics
 import customtkinter as ctk
 from tkinter import messagebox
 import sqlite3
@@ -8,7 +9,8 @@ from adb import cur, conn, get_worker_session_totals
 from firebase_sync import suppress_notifications_since, sync_queue_watermark
 import state
 from state import cart, current_worker, current_session
-from utils import clear, get_item_stock
+from utils import clear, get_recipe_stock
+from stock_control import deduct, StockError, portions
 from modules.cart_layout import calculate_cart_layout, diff_cart_rows
 from modules.cashier_ui import cashier_content_mode
 from modules.scanned_item import resolve_scanned_item
@@ -22,6 +24,44 @@ from modules.barcode_scanner import (
 # =========================================================
 # MAIN CASHIER
 # =========================================================
+def save_checkout(conn, cart, worker_id, session_id, now, is_debt=False, customer=None, debt_note=None):
+    diagnostics.event("checkout.start", count=len(cart), worker_id=worker_id, session_id=session_id,
+                      action="debt" if is_debt else "paid")
+    cur = conn.cursor()
+    with conn:
+        cur.execute("BEGIN IMMEDIATE")
+        watermark = sync_queue_watermark(conn)
+        cur.execute("""
+            INSERT INTO receipts (date,total,status,customer,worker_id,worker_session_id,income_date)
+            VALUES (?,0,?,?,?,?,?)
+        """, (now, "debt" if is_debt else "paid", customer, worker_id,
+              session_id, None if is_debt else now))
+        receipt_id = cur.lastrowid
+        total = 0
+        for name, item in cart.items():
+            item_id = item.get("id")
+            if not item_id:
+                row = cur.execute("SELECT id FROM items WHERE name=?", (name,)).fetchone()
+                if not row:
+                    raise StockError(f"العنصر {name} غير موجود")
+                item_id = row[0]
+            qty, price = item["qty"], item["price"]
+            cur.execute("""
+                INSERT INTO receipt_items (receipt_id,item_id,name,qty,price,cost)
+                VALUES (?,?,?,?,?,?)
+            """, (receipt_id, item_id, name, qty, price, item.get("cost") or 0))
+            deduct(cur, item_id, qty, cur.lastrowid)
+            total += price * qty
+        cur.execute("UPDATE receipts SET total=? WHERE id=?", (total, receipt_id))
+        if is_debt:
+            cur.execute("""
+                INSERT INTO debts (customer,amount,paid,note,created_at,receipt_id)
+                VALUES (?,?,0,?,?,?)
+            """, (customer, total, debt_note, now, receipt_id))
+        suppress_notifications_since(conn, watermark, keep_tables={"debts"} if is_debt else ())
+    diagnostics.event("checkout.saved", receipt_id=receipt_id, session_id=session_id, worker_id=worker_id)
+
+
 def show_cashier(main, refresh_callback):
 
     clear(main)
@@ -200,6 +240,8 @@ def show_cashier(main, refresh_callback):
             return
         last_completed_scan["time"] = time.monotonic()
         item = resolve_scanned_item(cur, code)
+        if not item:
+            diagnostics.event("scan.unmatched")
         if item:
             accept_scan(item)
         else:
@@ -246,6 +288,7 @@ def show_cashier(main, refresh_callback):
         print("Warning: Could not bind keyboard events for barcode scanning")
 
     def accept_scan(item):
+        diagnostics.event("scan.matched", item_id=item[0])
         last_completed_scan["time"] = time.monotonic()
         add_to_cart(item)
         try:
@@ -350,16 +393,7 @@ def show_cashier(main, refresh_callback):
             available = None if stock is None else stock
             availability_cache[item_id] = available
             return available
-        cur.execute("SELECT ingredient_id, qty FROM item_ingredients WHERE item_id=?", (item_id,))
-        recipe = cur.fetchall()
-        if not recipe:
-            return 0
-        min_available = float("inf")
-        for ing_id, needed_qty in recipe:
-            cur.execute("SELECT quantity FROM ingredients WHERE id=?", (ing_id,))
-            r = cur.fetchone()
-            min_available = min(min_available, (r[0] if r else 0) // needed_qty)
-        available = min_available if min_available != float("inf") else 0
+        available = get_recipe_stock(cur, item_id)
         availability_cache[item_id] = available
         return available
 
@@ -368,16 +402,14 @@ def show_cashier(main, refresh_callback):
             return {}
         placeholders = ",".join("?" for _ in item_ids)
         cur.execute(f"""
-            SELECT ii.item_id, ii.qty, ing.quantity
+            SELECT ii.item_id, SUM(ii.qty), ing.quantity
             FROM item_ingredients ii
-            JOIN ingredients ing ON ii.ingredient_id = ing.id
-            WHERE ii.item_id IN ({placeholders})
+            LEFT JOIN ingredients ing ON ii.ingredient_id = ing.id
+            WHERE ii.item_id IN ({placeholders}) GROUP BY ii.item_id, ii.ingredient_id
         """, item_ids)
         possible = {}
         for item_id, needed_qty, available_qty in cur.fetchall():
-            if not needed_qty:
-                continue
-            possible.setdefault(item_id, []).append((available_qty or 0) // needed_qty)
+            possible.setdefault(item_id, []).append(portions(available_qty, needed_qty))
         return {
             item_id: int(min(values)) if values else 0
             for item_id, values in possible.items()
@@ -637,6 +669,7 @@ def show_cashier(main, refresh_callback):
             if name not in cart:
                 return
             cart[name]["qty"] -= 1
+            diagnostics.event("cart.minus", item_id=cart[name]["id"], qty=cart[name]["qty"])
             if cart[name]["qty"] <= 0:
                 del cart[name]
             schedule_cart_refresh()
@@ -649,6 +682,7 @@ def show_cashier(main, refresh_callback):
                 messagebox.showwarning("تنبيه", "الكمية المتوفرة غير كافية")
                 return
             cart[name]["qty"] += 1
+            diagnostics.event("cart.plus", item_id=cart[name]["id"], qty=cart[name]["qty"])
             schedule_cart_refresh()
 
         ctk.CTkButton(card, text="-", width=30, height=30, command=decrease).pack(side="left", padx=2)
@@ -842,6 +876,7 @@ def show_cashier(main, refresh_callback):
             }
 
         cart[name]["qty"] += 1
+        diagnostics.event("cart.add", item_id=item_id, qty=cart[name]["qty"])
         schedule_cart_refresh()
 
     # =====================================================
@@ -851,143 +886,22 @@ def show_cashier(main, refresh_callback):
         if not cart:
             return
 
-        # STEP 1: validation
-        for name, item in cart.items():
-            qty_sold  = item["qty"]
-            item_id   = item.get("id")
-            item_type = item.get("type") or "fixed"
-            stock     = item.get("stock")
-
-            if not item_id:
-                cur.execute("SELECT id, stock, type FROM items WHERE name=?", (name,))
-                result = cur.fetchone()
-                if not result:
-                    messagebox.showerror("خطأ", f"العنصر {name} غير موجود")
-                    return
-                item_id, stock, item_type = result
-                item_type = item_type or "fixed"
-
-            available_qty = get_item_stock(cur, item_id, item_type, stock)
-            if available_qty is not None:
-                if available_qty <= 0:
-                    messagebox.showerror("خطأ", f"{name} غير متوفر")
-                    return
-                if qty_sold > available_qty:
-                    messagebox.showerror("خطأ", f"الكمية غير كافية لـ {name}")
-                    return
-
-        # STEP 2: ensure columns exist
         _ensure_receipt_debt_columns()
         _ensure_worker_columns()
-
-        paid_status = "debt" if is_debt else "paid"
-
-        # معلومات العامل وسجل يومه الحالي
-        worker_id = current_worker.get("id") if current_worker else None
-        worker_session_id = current_session.get("id") if current_session else None
-        receipt_time = datetime.now().isoformat()
-        income_date = None if is_debt else receipt_time
-        notification_watermark = sync_queue_watermark(conn)
-
-        try:
-            cur.execute("""
-                INSERT INTO receipts (date, total, status, customer, worker_id, worker_session_id, income_date)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (receipt_time, 0, paid_status, customer, worker_id, worker_session_id, income_date))
-        except sqlite3.OperationalError:
-            cur.execute("""
-                INSERT INTO receipts (time, total, status, customer, worker_id, worker_session_id, income_date)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (receipt_time, 0, paid_status, customer, worker_id, worker_session_id, income_date))
-
-        receipt_id = cur.lastrowid
-        total = 0
-
-        # STEP 3: process items
-        for name, item in cart.items():
-            qty_sold  = item["qty"]
-            price     = item["price"]
-            item_cost = item.get("cost") or 0
-            item_id   = item.get("id")
-            item_type = item.get("type") or "fixed"
-            stock     = item.get("stock")
-
-            if not item_id:
-                cur.execute("SELECT id, stock, type, cost FROM items WHERE name=?", (name,))
-                result = cur.fetchone()
-                if not result:
-                    continue
-                item_id, stock, item_type, item_cost = result
-                item_type = item_type or "fixed"
-
-            if item_type == "recipe":
-                cur.execute("SELECT ingredient_id, qty FROM item_ingredients WHERE item_id=?", (item_id,))
-                for ing_id, qty_needed in cur.fetchall():
-                    total_deduct = qty_needed * qty_sold
-                    cur.execute("""
-                        UPDATE ingredients
-                        SET quantity = CASE WHEN quantity - ? < 0 THEN 0 ELSE quantity - ? END
-                        WHERE id = ?
-                    """, (total_deduct, total_deduct, ing_id))
-            else:
-                cur.execute("""
-                    UPDATE items
-                    SET stock = CASE WHEN stock IS NULL THEN NULL
-                                     WHEN stock - ? < 0 THEN 0
-                                     ELSE stock - ? END
-                    WHERE id = ?
-                """, (qty_sold, qty_sold, item_id))
-
-            cur.execute("SELECT stock, type FROM items WHERE id=?", (item_id,))
-            row = cur.fetchone()
-            if row:
-                stock_after, type_after = row
-                type_after = type_after or item_type
-                try:
-                    real_after = get_item_stock(cur, item_id, type_after, stock_after)
-                except TypeError:
-                    real_after = get_item_stock(item_id, type_after, stock_after)
-
-                new_available = 1 if (
-                    type_after == "fixed" and (stock_after is None or stock_after > 0)
-                ) or (
-                    type_after != "fixed" and real_after is not None and real_after > 0
-                ) else 0
-                cur.execute("UPDATE items SET available=? WHERE id=?", (new_available, item_id))
-
-            subtotal = price * qty_sold
-            total   += subtotal
-
-            try:
-                cur.execute("""
-                    INSERT INTO receipt_items (receipt_id, item_id, name, qty, price, cost)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (receipt_id, item_id, name, qty_sold, price, item_cost))
-            except sqlite3.OperationalError:
-                cur.execute("""
-                    INSERT INTO receipt_items (receipt_id, name, qty, price)
-                    VALUES (?, ?, ?, ?)
-                """, (receipt_id, name, qty_sold, price))
-
-        cur.execute("UPDATE receipts SET total=? WHERE id=?", (total, receipt_id))
-
-        # STEP 4: if debt → link to debts table
         if is_debt:
             _ensure_debt_tables()
-            cur.execute("""
-                INSERT INTO debts (customer, amount, paid, note, created_at, receipt_id)
-                VALUES (?, ?, 0, ?, ?, ?)
-            """, (customer, total, debt_note, datetime.now().isoformat(), receipt_id))
+        worker_id = current_worker.get("id") if current_worker else None
+        session_id = current_session.get("id") if current_session else None
+        now = datetime.now().isoformat()
+        try:
+            save_checkout(conn, cart, worker_id, session_id, now, is_debt, customer, debt_note)
+        except (StockError, sqlite3.Error) as exc:
+            diagnostics.event("checkout.failed", error=exc, session_id=session_id)
+            availability_cache.clear()
+            load_items(selected_category["value"])
+            messagebox.showerror("خطأ", str(exc))
+            return
 
-        # A checkout is one new-receipt action. Keep its data sync, but do not
-        # turn the receipt or its stock deductions into a generic push. A debt
-        # created by the same checkout remains a separately notifiable event.
-        suppress_notifications_since(
-            conn,
-            notification_watermark,
-            keep_tables={"debts"} if is_debt else (),
-        )
-        conn.commit()
         cart.clear()
 
         product_page["limit"] = PRODUCT_BATCH_SIZE
@@ -1041,6 +955,19 @@ def show_cashier(main, refresh_callback):
 
     search_var.trace_add("write", schedule_search)
 
+    # SQLite changes data_version only when a different connection commits.
+    last_version = conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def refresh_external_changes():
+        nonlocal last_version
+        version = conn.execute("PRAGMA data_version").fetchone()[0]
+        if version != last_version:
+            last_version = version
+            availability_cache.clear()
+            load_items(selected_category["value"])
+        root.after(2000, refresh_external_changes)
+
+    root.after(2000, refresh_external_changes)
     load_items(reset_limit=True)
     body.bind("<Configure>", lambda event: schedule_cart_refresh())
     schedule_cart_refresh()
